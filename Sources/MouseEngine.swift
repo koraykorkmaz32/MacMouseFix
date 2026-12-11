@@ -3,19 +3,42 @@ import CoreGraphics
 import ServiceManagement
 
 enum MiddleClickAction: String, CaseIterable, Identifiable {
-    case defaultBehavior = "Varsayılan (Orta Tık)"
-    case missionControl = "Mission Control (Pencereler)"
-    case showDesktop = "Masaüstünü Göster"
+    case defaultBehavior = "default"
+    case missionControl = "missionControl"
+    case showDesktop = "showDesktop"
     
     var id: String { self.rawValue }
+    
+    func title(isTurkish: Bool) -> String {
+        switch self {
+        case .defaultBehavior:
+            return isTurkish ? "Varsayılan (Orta Tık)" : "Default (Middle Click)"
+        case .missionControl:
+            return isTurkish ? "Mission Control (Pencereler)" : "Mission Control"
+        case .showDesktop:
+            return isTurkish ? "Masaüstünü Göster" : "Show Desktop"
+        }
+    }
 }
 
 final class MouseEngine: ObservableObject {
-    @Published var isReverseScrollEnabled: Bool = true
-    @Published var isSmoothScrollEnabled: Bool = true
-    @Published var scrollSpeedMultiplier: Double = 1.5
-    @Published var isSideButtonsEnabled: Bool = true
-    @Published var middleClickAction: MiddleClickAction = .missionControl
+    private let defaults = UserDefaults.standard
+    
+    @Published var isReverseScrollEnabled: Bool {
+        didSet { defaults.set(isReverseScrollEnabled, forKey: "isReverseScrollEnabled") }
+    }
+    @Published var isSmoothScrollEnabled: Bool {
+        didSet { defaults.set(isSmoothScrollEnabled, forKey: "isSmoothScrollEnabled") }
+    }
+    @Published var scrollSpeedMultiplier: Double {
+        didSet { defaults.set(scrollSpeedMultiplier, forKey: "scrollSpeedMultiplier") }
+    }
+    @Published var isSideButtonsEnabled: Bool {
+        didSet { defaults.set(isSideButtonsEnabled, forKey: "isSideButtonsEnabled") }
+    }
+    @Published var middleClickAction: MiddleClickAction {
+        didSet { defaults.set(middleClickAction.rawValue, forKey: "middleClickAction") }
+    }
     @Published var launchAtLogin: Bool = false {
         didSet { updateLaunchAtLogin() }
     }
@@ -23,6 +46,7 @@ final class MouseEngine: ObservableObject {
     
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var permissionTimer: Timer?
     
     // Smooth Scroll Fizik Değişkenleri
     private var targetScrollDelta: Double = 0.0
@@ -30,18 +54,54 @@ final class MouseEngine: ObservableObject {
     private let timerQueue = DispatchQueue(label: "com.adarsoft.smoothscroll", qos: .userInteractive)
     
     init() {
+        // Kayıtlı ayarları yükle (ilk açılışta varsayılan değerleri ata)
+        self.isReverseScrollEnabled = defaults.object(forKey: "isReverseScrollEnabled") as? Bool ?? true
+        self.isSmoothScrollEnabled = defaults.object(forKey: "isSmoothScrollEnabled") as? Bool ?? true
+        let savedSpeed = defaults.double(forKey: "scrollSpeedMultiplier")
+        self.scrollSpeedMultiplier = savedSpeed > 0 ? savedSpeed : 1.5
+        self.isSideButtonsEnabled = defaults.object(forKey: "isSideButtonsEnabled") as? Bool ?? true
+        
+        if let savedAction = defaults.string(forKey: "middleClickAction"),
+           let action = MiddleClickAction(rawValue: savedAction) {
+            self.middleClickAction = action
+        } else {
+            self.middleClickAction = .missionControl
+        }
+        
         checkPermissions()
         checkLaunchAtLoginStatus()
+        
+        if hasAccessibilityPermission {
+            start()
+        } else {
+            startPermissionWatcher()
+        }
     }
     
     func checkPermissions() {
         let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false]
-        hasAccessibilityPermission = AXIsProcessTrustedWithOptions(options)
+        let granted = AXIsProcessTrustedWithOptions(options)
+        DispatchQueue.main.async {
+            self.hasAccessibilityPermission = granted
+            if granted && self.eventTap == nil {
+                self.start()
+                self.permissionTimer?.invalidate()
+                self.permissionTimer = nil
+            }
+        }
     }
     
     func requestPermissions() {
         let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        hasAccessibilityPermission = AXIsProcessTrustedWithOptions(options)
+        _ = AXIsProcessTrustedWithOptions(options)
+        startPermissionWatcher()
+    }
+    
+    private func startPermissionWatcher() {
+        guard permissionTimer == nil else { return }
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.checkPermissions()
+        }
     }
     
     private func checkLaunchAtLoginStatus() {
@@ -63,7 +123,7 @@ final class MouseEngine: ObservableObject {
                     }
                 }
             } catch {
-                print("Başlangıç ayarı güncellenemedi: \(error)")
+                // Sandbox kısıtlaması durumunda sessizce geç
             }
         }
     }
@@ -100,8 +160,8 @@ final class MouseEngine: ObservableObject {
     }
     
     private func startSmoothScrollLoop() {
+        guard smoothTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: timerQueue)
-        // ~120Hz (8ms aralıklarla) akıcı interpolasyon döngüsü
         timer.schedule(deadline: .now(), repeating: .milliseconds(8))
         timer.setEventHandler { [weak self] in
             self?.processSmoothScrollFrame()
@@ -116,7 +176,6 @@ final class MouseEngine: ObservableObject {
             return
         }
         
-        // Kalan mesafenin %22'sini bu karede kaydır (yumuşak sönümleme eğrisi)
         let step = targetScrollDelta * 0.22
         targetScrollDelta -= step
         
@@ -128,21 +187,26 @@ final class MouseEngine: ObservableObject {
             wheel2: 0,
             wheel3: 0
         ) {
-            // Kendi ürettiğimiz olayı tekrar yakalamamak için özel imza (999) ekliyoruz
             scrollEvent.setIntegerValueField(.eventSourceUserData, value: 999)
             scrollEvent.post(tap: .cghidEventTap)
         }
     }
     
     private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // Kendi ürettiğimiz yumuşak kaydırma sinyallerini doğrudan geçir
         if event.getIntegerValueField(.eventSourceUserData) == 999 {
             return Unmanaged.passUnretained(event)
         }
         
-        // 1. Kaydırma Tekerleği Kontrolü
+        // Sistem tap'i zaman aşımına uğratırsa otomatik yeniden etkinleştir
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        
+        // 1. Kaydırma Tekerleği Kontrolü (Sadece Harici Fare)
         if type == .scrollWheel {
-            // Trackpad sinyalleri sürekli (continuous) faz bilgisi taşır; harici fareler taşımaz
             let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             
             if !isContinuous {
@@ -153,7 +217,6 @@ final class MouseEngine: ObservableObject {
                 }
                 
                 if isSmoothScrollEnabled {
-                    // Tekerlek darbesini piksel hedef havuzuna ekle ve ham olayı yut
                     targetScrollDelta += deltaY * 18.0 * scrollSpeedMultiplier
                     return nil
                 } else {
@@ -168,26 +231,24 @@ final class MouseEngine: ObservableObject {
         if type == .otherMouseDown {
             let buttonNumber = event.getIntegerValueField(.mouseEventButtonNumber)
             
-            // Orta Tuş (Tekerlek Tıklaması)
             if buttonNumber == 2 && middleClickAction != .defaultBehavior {
                 switch middleClickAction {
                 case .missionControl:
-                    triggerSystemShortcut(keyCode: 126, flags: .maskControl) // Ctrl + Yukarı Ok
+                    triggerSystemShortcut(keyCode: 126, flags: .maskControl)
                 case .showDesktop:
-                    triggerSystemShortcut(keyCode: 103, flags: []) // F11
+                    triggerSystemShortcut(keyCode: 103, flags: [])
                 case .defaultBehavior:
                     break
                 }
                 return nil
             }
             
-            // Yan Tuşlar
             if isSideButtonsEnabled {
                 if buttonNumber == 3 {
-                    triggerSystemShortcut(keyCode: 33, flags: .maskCommand) // Cmd + [ (Geri)
+                    triggerSystemShortcut(keyCode: 33, flags: .maskCommand)
                     return nil
                 } else if buttonNumber == 4 {
-                    triggerSystemShortcut(keyCode: 30, flags: .maskCommand) // Cmd + ] (İleri)
+                    triggerSystemShortcut(keyCode: 30, flags: .maskCommand)
                     return nil
                 }
             }
