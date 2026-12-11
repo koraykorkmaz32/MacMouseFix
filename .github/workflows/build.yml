@@ -1,4 +1,4 @@
-name: Build macOS App
+name: Build macOS Release App
 
 on:
   push:
@@ -12,13 +12,55 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Build Release Binary
-        run: swift build -c release
+      - name: Build Universal Release Binary (Apple Silicon + Intel)
+        run: swift build -c release --arch arm64 --arch x86_64
 
-      - name: Create .app Bundle
+      - name: Generate App Icon (.icns)
+        run: |
+          swift -e '
+          import Cocoa
+          let size = NSSize(width: 1024, height: 1024)
+          let image = NSImage(size: size)
+          image.lockFocus()
+          let rect = NSRect(origin: .zero, size: size)
+          let path = NSBezierPath(roundedRect: rect.insetBy(dx: 80, dy: 80), xRadius: 180, yRadius: 180)
+          let gradient = NSGradient(starting: NSColor(calibratedRed: 0.12, green: 0.45, blue: 0.95, alpha: 1.0),
+                                    ending: NSColor(calibratedRed: 0.05, green: 0.25, blue: 0.70, alpha: 1.0))!
+          gradient.draw(in: path, angle: -90)
+          
+          if let symbol = NSImage(systemSymbolName: "computermouse.fill", accessibilityDescription: nil) {
+              let config = NSImage.SymbolConfiguration(pointSize: 480, weight: .regular)
+              let colored = symbol.withSymbolConfiguration(config)!
+              NSColor.white.set()
+              let symSize = colored.size
+              let symRect = NSRect(x: (1024 - symSize.width)/2, y: (1024 - symSize.height)/2, width: symSize.width, height: symSize.height)
+              colored.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+          }
+          image.unlockFocus()
+          
+          if let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) {
+              try png.write(to: URL(fileURLWithPath: "icon_1024.png"))
+          }
+          '
+          mkdir -p AppIcon.iconset
+          sips -z 16 16     icon_1024.png --out AppIcon.iconset/icon_16x16.png
+          sips -z 32 32     icon_1024.png --out AppIcon.iconset/icon_16x16@2x.png
+          sips -z 32 32     icon_1024.png --out AppIcon.iconset/icon_32x32.png
+          sips -z 64 64     icon_1024.png --out AppIcon.iconset/icon_32x32@2x.png
+          sips -z 128 128   icon_1024.png --out AppIcon.iconset/icon_128x128.png
+          sips -z 256 256   icon_1024.png --out AppIcon.iconset/icon_128x128@2x.png
+          sips -z 256 256   icon_1024.png --out AppIcon.iconset/icon_256x256.png
+          sips -z 512 512   icon_1024.png --out AppIcon.iconset/icon_256x256@2x.png
+          sips -z 512 512   icon_1024.png --out AppIcon.iconset/icon_512x512.png
+          cp icon_1024.png AppIcon.iconset/icon_512x512@2x.png
+          iconutil -c icns AppIcon.iconset
+
+      - name: Assemble .app Bundle
         run: |
           mkdir -p MacMouseFix.app/Contents/MacOS
-          cp .build/release/MacMouseFix MacMouseFix.app/Contents/MacOS/
+          mkdir -p MacMouseFix.app/Contents/Resources
+          cp .build/apple/Products/Release/MacMouseFix MacMouseFix.app/Contents/MacOS/
+          cp AppIcon.icns MacMouseFix.app/Contents/Resources/
           cat << 'EOF' > MacMouseFix.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,6 +68,8 @@ jobs:
           <dict>
               <key>CFBundleExecutable</key>
               <string>MacMouseFix</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundleIdentifier</key>
               <string>com.adarsoft.macmousefix</string>
               <key>CFBundleName</key>
@@ -33,16 +77,24 @@ jobs:
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
-              <string>1.0</string>
+              <string>1.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.utilities</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>13.0</string>
               <key>LSUIElement</key>
               <true/>
+              <key>NSHumanReadableCopyright</key>
+              <string>Copyright © 2026. All rights reserved.</string>
           </dict>
           </plist>
           EOF
-          zip -r MacMouseFix.zip MacMouseFix.app
+          zip -r MacMouseFix-Universal.zip MacMouseFix.app
 
       - name: Upload App Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MacMouseFix-macOS
-          path: MacMouseFix.zip
+          name: MacMouseFix-macOS-Release
+          path: MacMouseFix-Universal.zip
