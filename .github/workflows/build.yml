@@ -1,0 +1,48 @@
+name: Build macOS App
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build Release Binary
+        run: swift build -c release
+
+      - name: Create .app Bundle
+        run: |
+          mkdir -p MacMouseFix.app/Contents/MacOS
+          cp .build/release/MacMouseFix MacMouseFix.app/Contents/MacOS/
+          cat << 'EOF' > MacMouseFix.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>MacMouseFix</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.adarsoft.macmousefix</string>
+              <key>CFBundleName</key>
+              <string>MacMouseFix</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>LSUIElement</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          zip -r MacMouseFix.zip MacMouseFix.app
+
+      - name: Upload App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacMouseFix-macOS
+          path: MacMouseFix.zip
